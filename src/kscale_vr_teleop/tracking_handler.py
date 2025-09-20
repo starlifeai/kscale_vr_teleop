@@ -54,7 +54,7 @@ else:
 
 class TrackingHandler:
     def __init__(self, websocket, udp_host, udp_port=10000):
-        print("udp_host: ", udp_host)
+        #print("udp_host: ", udp_host)
         self.udp_host = udp_host
         self.udp_port = udp_port
 
@@ -82,7 +82,14 @@ class TrackingHandler:
         self.finger_server = FingerUDPHandler(udp_host=udp_host, udp_port=10002)
 
         self.room: rtc.Room | None = None
-
+        # ---- Head pose: last-value-wins state & TX loop control ----
+        self._head_pitch: float | None = None
+        self._head_yaw:   float | None = None
+        self._head_lock = asyncio.Lock()
+        self._tx_task: asyncio.Task | None = None
+        self._tx_rate_hz: float = 60.0     # fixed send rate for head pose
+        self._eps_pitch: float = 0.25      # deg threshold to send
+        self._eps_yaw:   float = 0.25
         
     async def init_livekit(self, identity: str="vr_sender"):
         """Connect once; call after creating handler"""
@@ -120,6 +127,11 @@ class TrackingHandler:
             print(f"[LiveKit] state -> {state}")
 
         await self.room.connect(self.LIVEKIT_URL, token)
+
+        # start head-pose TX loop once connected
+        if self._tx_task is None:
+            self._tx_task = asyncio.create_task(self._tx_head_loop())
+
     async def send_livekit_data(self, data, reliable=True):
         if not self.room:
             raise RuntimeError("LiveKit room not connected; call await init_livekit() first")
@@ -128,7 +140,42 @@ class TrackingHandler:
                 json.dumps(data).encode("utf-8"),
                 reliable=reliable,
             )
-        
+    async def _tx_head_loop(self):
+            """Fixed-rate publisher: sends latest head pose at _tx_rate_hz, unreliable, last-value-wins."""
+            period = 1.0 / max(1e-6, self._tx_rate_hz)
+            last_pitch = None
+            last_yaw = None
+            try:
+                while True:
+                    await asyncio.sleep(period)
+                    async with self._head_lock:
+                        pitch = self._head_pitch
+                        yaw   = self._head_yaw
+                    if pitch is None or yaw is None:
+                        continue
+
+                    # Optional quantization to reduce tiny updates
+                    qp = round(pitch, 1)
+                    qy = round(yaw,   1)
+
+                    need_send = (
+                        last_pitch is None or last_yaw is None or
+                        abs(qp - last_pitch) >= self._eps_pitch or
+                        abs(qy - last_yaw)   >= self._eps_yaw
+                    )
+                    if not need_send:
+                        continue
+
+                    try:
+                        await self.send_livekit_data({"command": "set", "pitch": qp, "yaw": qy}, reliable=False)
+                        last_pitch, last_yaw = qp, qy
+                    except Exception as e:
+                        # Optional: log at low frequency
+                        # print(f"[head tx] send error: {e}")
+                        pass
+            except asyncio.CancelledError:
+                return
+         
     async def handle_hand_tracking(self,event):
         print(event.keys())
 
@@ -210,22 +257,24 @@ class TrackingHandler:
             head = event['head']
             pitch = float(head["pitch"])
             yaw = float(head["yaw"])
-            matrix = np.array(head['head_matrix'], dtype=np.float32).reshape(4,4).T
+            #matrix = np.array(head['head_matrix'], dtype=np.float32).reshape(4,4).T
             print("Head pitch, yaw:", pitch, yaw)
-            print("Head matrix:", matrix)
-
+            #print("Head matrix:", matrix)
+            async with self._head_lock:
+                self._head_pitch = pitch
+                self._head_yaw   = yaw
             # Fire-and-forget publish (since this method isn't async)
-            if pitch is not None and yaw is not None:
-                async def _send():
-                    try:
-                        await self.send_livekit_data(
-                            {"command": "set", "pitch": pitch, "yaw": yaw},
-                            reliable=False
-                        )
-                    except Exception as e:
-                        print(f"LiveKit send error: {e}")
+            # if pitch is not None and yaw is not None:
+            #     async def _send():
+            #         try:
+            #             await self.send_livekit_data(
+            #                 {"command": "set", "pitch": pitch, "yaw": yaw},
+            #                 reliable=False
+            #             )
+            #         except Exception as e:
+            #             print(f"LiveKit send error: {e}")
 
-                asyncio.create_task(_send())
+            #     asyncio.create_task(_send())
 
         right_arm_joints, left_arm_joints, right_finger_angles, left_finger_angles = await self.teleop_core.compute_joint_angles()
         self.teleop_core.log_joint_angles(right_arm_joints, left_arm_joints)
